@@ -1,0 +1,21 @@
+# Render bu dosyayı okuyup sunucuyu kendisi kurar.
+services:
+  - type: web
+    name: akilli-birikim-mcp
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python sunucu.py
+    healthCheckPath: /saglik
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.5
+      # Giriş anahtarlarını imzalar; Render rastgele üretir
+      - key: GIZLI_ANAHTAR
+        generateValue: true
+      # sync: false = değeri dosyada yazmaz, kurulumda sana sorar
+      - key: HOCA_SIFRE
+        sync: false
+      - key: OGRENCI_SIFRE
+        sync: false
