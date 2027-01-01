@@ -35,9 +35,12 @@ def tanitim(mcp_adresi, araclar):
 <ol><li>Claude'da <a href="https://claude.ai/customize/connectors">bağlayıcılar sayfasını</a> aç.</li>
 <li><strong>Add</strong>, sonra <strong>Add custom connector</strong> seç ve yukarıdaki adresi yapıştır.</li>
 <li>Bağlanırken açılan giriş sayfasında sana verilen kullanıcı adı ve şifreyi yaz.</li>
-<li>Sohbette dene: "Bu ayki gelir gider özetimi göster" ya da "Markete 250 lira harcadım, kaydet".</li></ol>
+<li>Sohbette kendi bilgilerini yaz ve öneri iste. Hesabın boş başlar, öneri sadece senin yazdıklarına göre çıkar.</li></ol>
+<div class="kart"><p>Örnek mesaj (rakamları kendine göre değiştir):</p>
+<p style="margin:0">"Maaşım 40.000, kiram 12.000, markete 6.000 harcıyorum. 3 çeyrek altınım ve 200 dolarım var.
+Ayda 5.000 lira harcamak için kalsın, riskim orta. Kaydet ve nasıl birikim yapacağımı söyle."</p></div>
 <h2>Araçlar</h2><ul>{liste}</ul>
-<p class="soluk">Kayıtlar örnektir ve sunucu yeniden başlayınca başa döner. Gerçek kişisel bilgi girme.
+<p class="soluk">Yazdıkların hesabına özel saklanır, diğer hesaplar göremez; sunucuyu yöneten kişi teknik olarak erişebilir.
 Eğitim amaçlıdır, yatırım tavsiyesi değildir.</p>
 <script>document.getElementById("kopyala").onclick=async e=>{{const b=e.target;try{{await navigator.clipboard.writeText(document.getElementById("adres").textContent);b.textContent="Kopyalandı"}}catch{{b.textContent="Elle seçip kopyala"}}}}</script>""")
 

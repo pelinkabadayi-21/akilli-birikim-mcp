@@ -8,6 +8,7 @@ Adresler:    /        tanıtım sayfası
 Ortam değişkenleri (Render'da render.yaml'dan gelir):
   HOCA_SIFRE, OGRENCI_SIFRE   "hoca" ve "ogrenci" kullanıcılarının şifreleri (en az 8 karakter)
   GIZLI_ANAHTAR               giriş anahtarlarını imzalayan rastgele metin (en az 32 karakter)
+  DATABASE_URL                kayıtların saklandığı Postgres (isteğe bağlı, hesap.py'ye bak)
 
 Üç tür MCP ögesi vardır:
   @sunucu.tool()      araç: yapay zekanın çağırdığı fonksiyon
@@ -31,7 +32,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
-from pydantic import Field
+from pydantic import BaseModel, Field
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
 # Masaüstü uygulamasıyla aynı modüller
@@ -40,7 +41,7 @@ import piyasa
 import portfoy
 import sayfalar
 from giris import KAPSAM, Giris
-from ornek_veri import kullanici_veritabani
+from hesap import KayitHatasi, hesap_ac
 
 UYARI = "Bu bilgiler geçmiş fiyatlara dayanan basit bir hesaplamadır, yatırım tavsiyesi değildir."
 
@@ -79,7 +80,11 @@ sunucu = MCPServer(
         "Rakamları sadece araçlardan al, fiyat ya da kayıt uydurma. Tutar veya tür belirsizse kayıt "
         "eklemeden önce sor. Silmeden önce ilgili listeleme aracıyla doğru kaydı bul ve kullanıcıdan onay al. "
         "Birikim önerisi verirken bunun yatırım tavsiyesi olmadığını belirt. "
-        "Hesaplar örnek kayıtlarla açılır; bunların gerçek olmadığını unutma."
+        "Hesap boş başlar ve öneri sadece kullanıcının kendi yazdıklarına göre çıkar. Kayıt yoksa ya da araç "
+        "'eksik_bilgiler' döndürürse kullanıcıya gelirlerini, giderlerini, elindeki birikimleri, her ay harcamak için "
+        "ayırmak istediği parayı ve risk tercihini sor; cevabını kayitlarimi_gir ile tek seferde kaydet, sonra "
+        "birikim_onerisi çağır. Söylemediği bir rakamı tahmin edip kaydetme. Aynı bilgiyi ikinci kez kaydetmemek "
+        "için önce islemleri_listele ve birikimlerim ile neyin kayıtlı olduğuna bak."
     ),
     # Giriş yapılmadan hiçbir araç çalışmaz: kurallar giris.py içinde
     auth_server_provider=giris,
@@ -112,19 +117,17 @@ VarlikKodu = Literal[tuple(portfoy.VARLIK_TURLERI)]
 # ---------------------------------------------------------------- Yardımcılar
 @contextmanager
 def veritabani():
-    """Giriş yapan kullanıcının veritabanını açar, iş bitince kapatır. Kullanıcı adı, Claude'un gönderdiği
+    """Giriş yapan kullanıcının kayıtlarını açar, iş bitince kapatır. Kullanıcı adı, Claude'un gönderdiği
     imzalı anahtardan okunur; yapay zeka ya da istemci başka birinin adını yazamaz."""
     anahtar = get_access_token()
     if anahtar is None or not anahtar.subject:
         raise ToolError("Önce giriş yapılmalı.")
-    db = kullanici_veritabani(anahtar.subject)
     try:
-        yield db
+        with hesap_ac(anahtar.subject) as db:
+            yield db
     # Modüllerin verdiği Türkçe hata mesajlarını yapay zekanın okuyabileceği hataya çevir
-    except ValueError as e:
+    except (ValueError, KayitHatasi) as e:
         raise ToolError(str(e)) from e
-    finally:
-        db.kapat()
 
 
 # Ayı doğrular; boşsa bu ayı döndürür
@@ -163,6 +166,44 @@ def _y(sayi, basamak=2):
 def _yuzde(oran):
     """0.0523 -> 5.23"""
     return None if oran is None else round(oran * 100, 2)
+
+
+def _eksikler(db, ozet):
+    """Kişinin henüz yazmadığı bilgiler. Yapay zeka bunları kullanıcıya sorar."""
+    eksik = []
+    if not ozet["gelir"]:
+        eksik.append("bu ayın gelirleri")
+    if not ozet["gider"]:
+        eksik.append("bu ayın giderleri")
+    if not db.varliklarim():
+        eksik.append("eldeki birikimler (altın, döviz, hisse, kripto, nakit; hiç yoksa sorun değil)")
+    if not db.ayar("secildi_yasam_payi"):
+        eksik.append("her ay harcamak için ayrılacak para (yaşam payı)")
+    if not db.ayar("secildi_risk_profili"):
+        eksik.append("risk tercihi (Düşük, Orta, Yüksek)")
+    return eksik
+
+
+def _ayar_yaz(db, verilen):
+    """Ayarları kaydeder ve kişinin bunları kendisinin seçtiğini not eder. Eski ve yeni değerleri döndürür."""
+    degisen = {}
+    for k, v in verilen.items():
+        # Masaüstü uygulaması gibi tam sayıları ".0" olmadan sakla (5000.0 -> 5000)
+        if isinstance(v, float) and v.is_integer():
+            v = int(v)
+        degisen[k] = {"eski": db.ayar(k), "yeni": str(v).strip()}
+        db.ayar_kaydet(k, str(v).strip())
+        db.ayar_kaydet(f"secildi_{k}", "1")
+    return degisen
+
+
+def _kategori_bul(db, tur, kategori):
+    """Kategoriyi kullanıcının listesinde bulur; yoksa yapay zekaya seçenekleri söyler."""
+    liste = db.kategoriler(tur)
+    eslesen = next((k for k in liste if _ayni(k, kategori)), None)
+    if eslesen is None:
+        raise ToolError(f"'{kategori}' diye bir {tur.lower()} kategorisi yok. Seçenekler: {', '.join(liste)}")
+    return eslesen
 
 
 def _piyasa_oku(yenile=False):
@@ -216,6 +257,9 @@ def aylik_ozet(ay: Ay = None) -> dict:
         if hedef:
             sonuc["hedef"] = {"ad": db.ayar("hedef_adi") or "Birikim hedefi", "tutar": hedef, "biriken": biriken,
                               "kalan": _y(max(hedef - biriken, 0)), "tamamlanan_yuzde": _yuzde(biriken / hedef)}
+        eksik = _eksikler(db, o)
+        if eksik:
+            sonuc["eksik_bilgiler"] = eksik
         return sonuc
 
 
@@ -252,11 +296,7 @@ def islem_ekle(
     """Yeni bir gelir ya da gider kaydı ekler."""
     tarih = _tarih(tarih)
     with veritabani() as db:
-        # Kategori kullanıcının listesinde yoksa kaydetme, yapay zekaya seçenekleri söyle
-        liste = db.kategoriler(tur)
-        eslesen = next((k for k in liste if _ayni(k, kategori)), None)
-        if eslesen is None:
-            raise ToolError(f"'{kategori}' diye bir {tur.lower()} kategorisi yok. Seçenekler: {', '.join(liste)}")
+        eslesen = _kategori_bul(db, tur, kategori)
         kayit_id = db.islem_ekle(tur, eslesen, tutar, tarih, aciklama)
         o = db.ay_ozeti(tarih[:7])
         return {"eklenen": {"id": kayit_id, "tarih": tarih, "tur": tur, "kategori": eslesen,
@@ -360,7 +400,93 @@ def varlik_sil(varlik_id: Annotated[int, Field(description="birikimlerim aracın
     return {"silinen": {**kayit, "ad": portfoy.tur_adi(kayit["kod"])}}
 
 
+# ---------------------------------------------------------------- Hepsini tek seferde girme
+class Islem(BaseModel):
+    """Toplu girişteki tek bir gelir ya da gider."""
+    kategori: str = Field(description="Gelir: Maaş, Burs, Harçlık, Ek iş, Kira geliri, Diğer. Gider: Kira, Market, "
+                          "Faturalar, Ulaşım, Eğitim, Sağlık, Eğlence, Giyim, Yeme-içme, Abonelik, Kredi/Borç, Diğer.")
+    tutar: Tutar
+    tarih: Tarih = None
+    aciklama: str = ""
+
+
+class Birikim(BaseModel):
+    """Toplu girişteki tek bir varlık."""
+    kod: VarlikKodu = Field(description="varlik_ekle aracındaki varlık kodu, ör. gram_altin, ceyrek, usd, nakit")
+    miktar: Tutar
+    alis_fiyati_tl: Negatifsiz = Field(0, description="1 birimin TL alış fiyatı. Bilinmiyorsa 0.")
+
+
+@sunucu.tool(title="Kayıtlarımı gir", annotations=EKLER)
+def kayitlarimi_gir(
+    gelirler: list[Islem] = [],
+    giderler: list[Islem] = [],
+    birikimler: Annotated[list[Birikim], Field(description="Kişinin elinde şu an bulunan varlıklar.")] = [],
+    yasam_payi: Annotated[Negatifsiz | None, Field(description="Her ay harcamak için ayrılacak tutar.")] = None,
+    risk_profili: Risk | None = None,
+    mevcut_acil_fon: Annotated[Negatifsiz | None, Field(
+        description="Acil durum için kenarda tutulan para. Aynı parayı birikimlere nakit olarak da yazma.")] = None,
+) -> dict:
+    """Kişinin gelirlerini, giderlerini, elindeki birikimleri ve tercihlerini tek seferde kaydeder. Mevcut kayıtlara
+    ekler, onları silmez. Sadece kullanıcının söylediği rakamları yaz. Bir satır hatalıysa hiçbiri kaydedilmez."""
+    ayarlar = {k: v for k, v in {"yasam_payi": yasam_payi, "risk_profili": risk_profili,
+                                 "mevcut_acil_fon": mevcut_acil_fon}.items() if v is not None}
+    if not (gelirler or giderler or birikimler or ayarlar):
+        raise ToolError("Kaydedilecek en az bir bilgi ver.")
+    with veritabani() as db:
+        # Önce hepsini denetle, sonra yaz: yarısı kaydedilmiş bir liste oluşmasın
+        satirlar = [(tur, _kategori_bul(db, tur, i.kategori), i.tutar, _tarih(i.tarih), i.aciklama)
+                    for tur, liste in (("Gelir", gelirler), ("Gider", giderler)) for i in liste]
+        for satir in satirlar:
+            db.islem_ekle(*satir)
+        for b in birikimler:
+            db.varlik_ekle(b.kod, b.miktar, b.alis_fiyati_tl)
+        _ayar_yaz(db, ayarlar)
+        ay = _ay(None)
+        o = db.ay_ozeti(ay)
+        return {"eklenen": {"gelir": len(gelirler), "gider": len(giderler), "birikim": len(birikimler),
+                            "ayarlar": ayarlar},
+                "bu_ay": {"ay": ay, "gelir": _y(o["gelir"]), "gider": _y(o["gider"]), "kalan": _y(o["net"])},
+                "eksik_bilgiler": _eksikler(db, o)}
+
+
 # ---------------------------------------------------------------- Birikim önerisi
+def _birikime_gore_ayarla(sonuc, varliklar):
+    """Yatırılacak parayı, kişinin elindekilerle birlikte hedef dağılıma yaklaşacak şekilde paylaştırır.
+
+    Örnek: hedefte altın %30 ama birikimin çoğu zaten altınsa, bu ayın parası az olan gruplara gider.
+    """
+    yatirilacak = sum(d["tutar"] for d in sonuc["dagilim"])
+    toplam = varliklar["toplam"] + yatirilacak
+    for d in sonuc["dagilim"]:
+        d["hedef"] = d["yuzde"]
+        d["eksik"] = max(toplam * d["yuzde"] / 100 - varliklar["gruplar"].get(d["grup"], 0), 0)
+    eksik_toplam = sum(d["eksik"] for d in sonuc["dagilim"])
+    for d in sonuc["dagilim"]:
+        d["yuzde"] = d["eksik"] / eksik_toplam * 100
+        yeni = yatirilacak * d["eksik"] / eksik_toplam
+        if d.get("miktar"):
+            d["miktar"] *= yeni / d["tutar"]
+        d["tutar"] = yeni
+
+
+def _birikim_bolumu(sonuc, varliklar):
+    """Rapora eklenen 'elindeki birikimler' bölümü."""
+    hedefler = {d["grup"]: d["hedef"] for d in sonuc["dagilim"]}
+    satirlar = [f"ELİNDEKİ BİRİKİMLER  (toplam {danisman.tl(varliklar['toplam'])})", "-" * 44]
+    for grup in sorted(set(varliklar["gruplar"]) | set(hedefler), key=lambda g: -varliklar["gruplar"].get(g, 0)):
+        tutar = varliklar["gruplar"].get(grup, 0)
+        satir = f"* {grup:<12} {danisman.tl(tutar)}  (şu an %{tutar / varliklar['toplam'] * 100:.0f}"
+        satirlar.append(satir + (f", hedef %{hedefler.get(grup, 0):.0f})" if hedefler else ")"))
+    if hedefler:
+        satirlar.append("Bu ayın parası, elindekilerle birlikte hedefe yaklaşacak şekilde paylaştırıldı.")
+        fazla = [d["grup"] for d in sonuc["dagilim"] if d["tutar"] < 0.01]
+        if fazla:
+            satirlar.append(f"Zaten yeterince olduğu için bu ay eklenmeyenler: {', '.join(fazla)}")
+    satirlar += [f"(!) {u}" for u in varliklar["uyarilar"]]
+    return satirlar
+
+
 def _oneri_raporu(ay, **gecici):
     """Kayıtlı ayarlarla (varsa geçici değerlerle) öneri raporunu hazırlar."""
     ay = _ay(ay)
@@ -368,6 +494,14 @@ def _oneri_raporu(ay, **gecici):
         ayarlar = {a: _sayi(db, a) for a in ("yasam_payi", "acil_durum_ay", "mevcut_acil_fon")}
         ayarlar["risk_profili"] = db.ayar("risk_profili")
         ozet, simge = db.ay_ozeti(ay), db.ayar("para_birimi")
+        eksik, kayitlar = _eksikler(db, ozet), db.varliklarim()
+        secilmeyen = [(a, ad) for a, ad in (("yasam_payi", "yaşam payı"), ("risk_profili", "risk profili"))
+                      if not db.ayar(f"secildi_{a}") and gecici.get(a) is None]
+    # Gelir yazılmadan öneri çıkmaz; uydurma rakamla rapor vermek yerine neyin sorulacağı söylenir
+    if not ozet["gelir"]:
+        return (f"{ay} ayı için gelir yazılmamış, bu yüzden öneri hazırlanamadı.\n"
+                f"Kullanıcıya şunları sor: {'; '.join(eksik)}.\n"
+                "Cevabını kayitlarimi_gir ile kaydedip öneriyi tekrar iste.")
     # Kullanıcı "yüksek riskle dene" gibi bir şey dediyse sadece bu hesapta kullanılır, kaydedilmez
     ayarlar.update({k: v for k, v in gecici.items() if v is not None})
     danisman.PARA_BIRIMI = PARA_BIRIMLERI.get(simge, "TL")
@@ -377,7 +511,26 @@ def _oneri_raporu(ay, **gecici):
     if danisman.PARA_BIRIMI != "TL":
         for d in sonuc["dagilim"]:
             d.pop("miktar", None)
+    # Kişinin elindeki birikimleri de hesaba kat (fiyatlar TL olduğu için sadece TL hesaplarda)
+    bolum = []
+    if kayitlar and danisman.PARA_BIRIMI == "TL":
+        varliklar = portfoy.degerle(kayitlar, veri["varliklar"])
+        if varliklar["toplam"] > 0:
+            if sonuc["dagilim"]:
+                _birikime_gore_ayarla(sonuc, varliklar)
+            bolum = _birikim_bolumu(sonuc, varliklar)
+            sonuc["dagilim"] = [d for d in sorted(sonuc["dagilim"], key=lambda d: -d["tutar"]) if d["tutar"] >= 0.01]
+        if varliklar["eksik_fiyat"]:
+            bolum.append(f"(!) {varliklar['eksik_fiyat']} varlığın fiyatı alınamadı, hesaba katılmadı.")
     rapor = danisman.rapor_metni(sonuc, ay)
+    if bolum:
+        rapor += "\n\n" + "\n".join(bolum)
+    if not ozet["gider"]:
+        rapor += "\n\n(!) Bu ay için hiç gider yazılmamış. Giderler eklenince öneri değişir."
+    if secilmeyen:
+        degerler = ", ".join(f"{ad}: {ayarlar[a]:g} TL" if a == "yasam_payi" and danisman.PARA_BIRIMI == "TL"
+                             else f"{ad}: {ayarlar[a]}" for a, ad in secilmeyen)
+        rapor += f"\n\n(!) Kullanıcı seçmediği için varsayılan kullanıldı ({degerler}). Kendi tercihini sor."
     if uyarilar:
         rapor += "\n\nPiyasa verisi: " + " ".join(uyarilar)
     return rapor
@@ -391,8 +544,9 @@ def birikim_onerisi(
     acil_durum_ay: Annotated[Negatifsiz | None, Field(description="Acil fon kaç aylık gider olsun. Boşsa kayıtlı ayar.")] = None,
     mevcut_acil_fon: Annotated[Negatifsiz | None, Field(description="Kenarda duran acil fon. Boşsa kayıtlı ayar.")] = None,
 ) -> str:
-    """Kalan paradan yaşam payını ve acil durum fonunu ayırıp gerisini risk profiline göre mevduat, altın, döviz, borsa
-    ve kriptoya dağıtan raporu hazırlar. Verilen değerler sadece bu hesapta kullanılır, ayarlara kaydedilmez."""
+    """Kişinin kendi yazdığı gelir, gider ve birikimlere göre öneri raporu hazırlar: kalan paradan yaşam payını ve acil
+    durum fonunu ayırır, gerisini elindeki birikimleri de hesaba katıp mevduat, altın, döviz, borsa ve kriptoya dağıtır.
+    Verilen değerler sadece bu hesapta kullanılır, ayarlara kaydedilmez."""
     return _oneri_raporu(ay, risk_profili=risk_profili, yasam_payi=yasam_payi,
                          acil_durum_ay=acil_durum_ay, mevcut_acil_fon=mevcut_acil_fon)
 
@@ -428,14 +582,8 @@ def ayarlari_degistir(
     verilen = {k: v for k, v in verilen.items() if v is not None}
     if not verilen:
         raise ToolError("Değiştirilecek en az bir ayar ver.")
-    degisen = {}
     with veritabani() as db:
-        for k, v in verilen.items():
-            # Masaüstü uygulaması gibi tam sayıları ".0" olmadan sakla (5000.0 -> 5000)
-            if isinstance(v, float) and v.is_integer():
-                v = int(v)
-            degisen[k] = {"eski": db.ayar(k), "yeni": str(v).strip()}
-            db.ayar_kaydet(k, str(v).strip())
+        degisen = _ayar_yaz(db, verilen)
     return {"degisen": degisen}
 
 
@@ -444,6 +592,14 @@ def ayarlari_degistir(
 def bu_ay_raporu() -> str:
     """Bu ayın gelir-gider özeti ve birikim önerisi (kayıtlı ayarlarla)."""
     return _oneri_raporu(None)
+
+
+@sunucu.prompt(title="Kayıtlarımı gir ve öneri al")
+def basla() -> str:
+    """Gelir, gider ve birikimleri sorar, kaydeder ve bunlara göre öneri verir."""
+    return ("Kendi bilgilerime göre birikim önerisi almak istiyorum. Önce kayıtlı bir şeyim var mı bak. Yoksa bana "
+            "gelirlerimi, giderlerimi, elimdeki birikimleri, her ay harcamak için ayırmak istediğim parayı ve risk "
+            "tercihimi sor. Cevabımı kayitlarimi_gir ile kaydet, sonra birikim_onerisi ile öneriyi göster ve sade anlat.")
 
 
 @sunucu.prompt(title="Bu ayı yorumla")
